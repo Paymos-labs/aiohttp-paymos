@@ -964,3 +964,164 @@ def test_r2_3_r2_4_one_byte_raw_deflate_chunk_and_trailing_gzip_data_rejection()
             await runner.cleanup()
 
     asyncio.run(_run())
+
+
+def test_r10_a5_07_non_boolean_missing_and_ambiguous_is_test_fail_closed_before_dedup() -> None:
+    """R10-A5-07: Reject missing, None, 1, 0, 'true', 'false', and dual-env v1 strictly BEFORE dedup."""
+    from aiohttp_paymos.webhook import (
+        WebhookEnvironmentMismatchError,
+        classify_webhook_secret_environment,
+        validate_webhook_secret_environment_parity,
+        verify_webhook_signature_with_matched_secrets,
+    )
+
+    assert classify_webhook_secret_environment("whsec_live_abc") is False
+    assert classify_webhook_secret_environment("whsec_test_abc") is True
+    assert classify_webhook_secret_environment("whsec_generic_abc") is None
+    assert classify_webhook_secret_environment("whsec_test") is None
+
+    # Direct parity helper enforces strict type(raw_is_test) is bool
+    for bad_data in (
+        {},
+        {"is_test": None},
+        {"is_test": 1},
+        {"is_test": 0},
+        {"is_test": "true"},
+        {"is_test": "false"},
+        {"is_test": []},
+    ):
+        with pytest.raises(WebhookEnvironmentMismatchError):
+            validate_webhook_secret_environment_parity(bad_data, "whsec_live_strict")
+        with pytest.raises(WebhookEnvironmentMismatchError):
+            validate_webhook_secret_environment_parity(bad_data, "whsec_test_strict")
+
+    # Ambiguous dual-env match fails closed
+    with pytest.raises(WebhookEnvironmentMismatchError):
+        validate_webhook_secret_environment_parity(
+            {"is_test": False}, ("whsec_live_a", "whsec_test_b")
+        )
+
+    async def _run() -> None:
+        live_secret = "whsec_live_r10_strict_1"
+        test_secret = "whsec_test_r10_strict_2"
+        now = 1700000000
+        try_acquire_calls = 0
+
+        class _SpyDedup:
+            def __init__(self) -> None:
+                self.items: set[str] = set()
+
+            def seen(self, event_id: str) -> bool:
+                return event_id in self.items
+
+            def mark(self, event_id: str) -> None:
+                self.items.add(event_id)
+
+            def unmark(self, event_id: str) -> None:
+                self.items.discard(event_id)
+
+            def try_acquire(self, event_id: str) -> bool:
+                nonlocal try_acquire_calls
+                try_acquire_calls += 1
+                if event_id in self.items:
+                    return False
+                self.items.add(event_id)
+                return True
+
+        spy_dedup = _SpyDedup()
+        handler_calls = 0
+
+        async def _handler(request: web.Request) -> web.Response:
+            nonlocal handler_calls
+            handler_calls += 1
+            return web.json_response({"ok": True, "id": get_paymos_webhook_event(request)["event_id"]})
+
+        app = web.Application(
+            middlewares=[
+                paymos_webhook_middleware(
+                    secret=live_secret,
+                    previous_secret=test_secret,
+                    paths=("/webhooks/paymos",),
+                    deduplicator=spy_dedup,
+                    now_provider=lambda: now,
+                )
+            ]
+        )
+        app.router.add_post("/webhooks/paymos", _handler)
+
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        try:
+            port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+            url = f"http://127.0.0.1:{port}/webhooks/paymos"
+
+            async with aiohttp.ClientSession() as session:
+                bad_datas: list[dict[str, Any]] = [
+                    {"invoice_id": "inv_missing"},
+                    {"invoice_id": "inv_none", "is_test": None},
+                    {"invoice_id": "inv_int_1", "is_test": 1},
+                    {"invoice_id": "inv_int_0", "is_test": 0},
+                    {"invoice_id": "inv_str_t", "is_test": "true"},
+                    {"invoice_id": "inv_str_f", "is_test": "false"},
+                ]
+                for idx, bad_data in enumerate(bad_datas):
+                    body = json.dumps(
+                        {
+                            "event_id": f"evt_bad_{idx}",
+                            "event_type": "invoice.paid",
+                            "version": 1,
+                            "occurred_at": now,
+                            "data": bad_data,
+                        },
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    for sec in (live_secret, test_secret):
+                        sig = build_webhook_signature_header(sec, now, body)
+                        async with session.post(url, data=body, headers={"X-Webhook-Signature": sig}) as r:
+                            assert r.status == 403
+                            assert r.headers["Content-Type"] == "application/problem+json; charset=utf-8"
+                            assert r.headers["X-Content-Type-Options"] == "nosniff"
+                            assert r.headers["Cache-Control"] == "no-store"
+                            raw_txt = await r.text()
+                            assert sec not in raw_txt
+                            prob = json.loads(raw_txt)
+                            assert prob["code"] == "environment_mismatch"
+                            assert prob["status"] == 403
+
+                # Dual-v1 matching BOTH whsec_live_* and whsec_test_* fails closed 403 even with bool is_test!
+                dual_body = json.dumps(
+                    {
+                        "event_id": "evt_dual_ambig",
+                        "event_type": "invoice.paid",
+                        "version": 1,
+                        "occurred_at": now,
+                        "data": {"invoice_id": "inv_dual", "is_test": False},
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                dual_sig = build_webhook_signature_header(
+                    live_secret, now, dual_body, secondary_secret=test_secret
+                )
+                res_dual, matched_dual = verify_webhook_signature_with_matched_secrets(
+                    dual_body,
+                    dual_sig,
+                    live_secret,
+                    previous_secret=test_secret,
+                    now_seconds=now,
+                )
+                assert res_dual.valid is True
+                assert set(matched_dual) == {live_secret, test_secret}
+
+                async with session.post(url, data=dual_body, headers={"X-Webhook-Signature": dual_sig}) as r:
+                    assert r.status == 403
+                    assert (await r.json())["code"] == "environment_mismatch"
+
+                assert try_acquire_calls == 0
+                assert handler_calls == 0
+                assert spy_dedup.items == set()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())

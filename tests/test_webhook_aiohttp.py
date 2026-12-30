@@ -488,3 +488,160 @@ def test_webhook_middleware_unmarks_dedup_on_handler_500() -> None:
             await runner.cleanup()
 
     asyncio.run(_run())
+
+
+def test_webhook_explicit_prefix_environment_parity_and_rotation() -> None:
+    """R10-A5-07: Explicit whsec_live_/whsec_test_ matched secrets enforce strict boolean data.is_test before dedup."""
+
+    async def _run() -> None:
+        live_primary = "whsec_live_aio_primary_1"
+        live_previous = "whsec_live_aio_previous_0"
+        test_secret = "whsec_test_aio_sandbox_1"
+        generic_secret = "whsec_generic_aio_legacy_1"
+        now = 1700000000
+        live_dedup = EventDeduplicator(max_entries=100, ttl_seconds=60.0)
+        test_dedup = EventDeduplicator(max_entries=100, ttl_seconds=60.0)
+        generic_dedup = EventDeduplicator(max_entries=100, ttl_seconds=60.0)
+        handler_hits: list[str] = []
+
+        def _make_body(event_id: str, data: dict[str, Any]) -> bytes:
+            return json.dumps(
+                {
+                    "event_id": event_id,
+                    "event_type": "invoice.paid",
+                    "version": 1,
+                    "occurred_at": now,
+                    "data": data,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+
+        async def ok_handler(request: web.Request) -> web.Response:
+            ev = get_paymos_webhook_event(request)
+            handler_hits.append(ev["event_id"])
+            return web.json_response(
+                {
+                    "ok": True,
+                    "event_id": ev["event_id"],
+                    "is_duplicate": bool(request.get(PAYMOS_WEBHOOK_IS_DUPLICATE_KEY, False)),
+                }
+            )
+
+        app = web.Application(
+            middlewares=[
+                paymos_webhook_middleware(
+                    secret=live_primary,
+                    previous_secret=live_previous,
+                    paths=("/webhooks/live",),
+                    deduplicator=live_dedup,
+                    now_provider=lambda: now,
+                ),
+                paymos_webhook_middleware(
+                    secret=test_secret,
+                    paths=("/webhooks/test",),
+                    deduplicator=test_dedup,
+                    now_provider=lambda: now,
+                ),
+                paymos_webhook_middleware(
+                    secret=generic_secret,
+                    previous_secret=live_previous,
+                    paths=("/webhooks/mixed",),
+                    deduplicator=generic_dedup,
+                    now_provider=lambda: now,
+                ),
+            ]
+        )
+        app.router.add_post("/webhooks/live", ok_handler)
+        app.router.add_post("/webhooks/test", ok_handler)
+        app.router.add_post("/webhooks/mixed", ok_handler)
+
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        try:
+            port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+            base = f"http://127.0.0.1:{port}"
+
+            async with aiohttp.ClientSession() as session:
+                # 1. whsec_live_* rejects sandbox is_test=True with 403 environment_mismatch BEFORE dedup
+                sb_body = _make_body("evt_live_nopollute", {"invoice_id": "inv_1", "is_test": True})
+                for secret_used in (live_primary, live_previous):
+                    sig = build_webhook_signature_header(secret_used, now, sb_body)
+                    async with session.post(
+                        f"{base}/webhooks/live",
+                        data=sb_body,
+                        headers={"X-Webhook-Signature": sig},
+                    ) as r:
+                        assert r.status == 403
+                        _assert_problem_headers(r)
+                        raw_err = await r.text()
+                        assert secret_used not in raw_err
+                        prob = json.loads(raw_err)
+                        assert prob["code"] == "environment_mismatch"
+                        assert prob["status"] == 403
+                assert live_dedup.seen("evt_live_nopollute") is False
+                assert handler_hits == []
+
+                # 2. Same event_id with matching is_test=False succeeds as non-duplicate (primary & rotated previous)
+                live_body = _make_body("evt_live_nopollute", {"invoice_id": "inv_1", "is_test": False})
+                sig_live = build_webhook_signature_header(live_previous, now, live_body)
+                async with session.post(
+                    f"{base}/webhooks/live",
+                    data=live_body,
+                    headers={"X-Webhook-Signature": sig_live},
+                ) as r:
+                    assert r.status == 200
+                    assert await r.json() == {
+                        "ok": True,
+                        "event_id": "evt_live_nopollute",
+                        "is_duplicate": False,
+                    }
+                assert live_dedup.seen("evt_live_nopollute") is True
+
+                # 3. whsec_test_* rejects is_test=False (403) and accepts is_test=True (200)
+                prod_body = _make_body("evt_test_1", {"invoice_id": "inv_2", "is_test": False})
+                async with session.post(
+                    f"{base}/webhooks/test",
+                    data=prod_body,
+                    headers={"X-Webhook-Signature": build_webhook_signature_header(test_secret, now, prod_body)},
+                ) as r:
+                    assert r.status == 403
+                    _assert_problem_headers(r)
+                    assert (await r.json())["code"] == "environment_mismatch"
+                assert test_dedup.seen("evt_test_1") is False
+
+                test_ok_body = _make_body("evt_test_1", {"invoice_id": "inv_2", "is_test": True})
+                async with session.post(
+                    f"{base}/webhooks/test",
+                    data=test_ok_body,
+                    headers={"X-Webhook-Signature": build_webhook_signature_header(test_secret, now, test_ok_body)},
+                ) as r:
+                    assert r.status == 200
+                    assert (await r.json())["is_duplicate"] is False
+
+                # 4. Mixed rotation (generic primary + whsec_live_ previous):
+                #    - signed by generic secret without is_test -> backwards compatible 200
+                #    - signed by rotated whsec_live_ secret without is_test -> 403 environment_mismatch
+                no_flag_body = _make_body("evt_mixed_1", {"invoice_id": "inv_3"})
+                async with session.post(
+                    f"{base}/webhooks/mixed",
+                    data=no_flag_body,
+                    headers={"X-Webhook-Signature": build_webhook_signature_header(live_previous, now, no_flag_body)},
+                ) as r:
+                    assert r.status == 403
+                    _assert_problem_headers(r)
+                    assert (await r.json())["code"] == "environment_mismatch"
+                assert generic_dedup.seen("evt_mixed_1") is False
+
+                async with session.post(
+                    f"{base}/webhooks/mixed",
+                    data=no_flag_body,
+                    headers={"X-Webhook-Signature": build_webhook_signature_header(generic_secret, now, no_flag_body)},
+                ) as r:
+                    assert r.status == 200
+                    assert (await r.json())["is_duplicate"] is False
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())

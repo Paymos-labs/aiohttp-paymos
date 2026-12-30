@@ -61,6 +61,27 @@
         "operation": "time"
       }
     ],
+    "catalog": [
+      {
+        "method": "GET",
+        "path": "/v1/catalog",
+        "operation": "get"
+      }
+    ],
+    "rates": [
+      {
+        "method": "GET",
+        "path": "/v1/rates",
+        "operation": "get"
+      }
+    ],
+    "projects": [
+      {
+        "method": "GET",
+        "path": "/v1/projects/{project_id}/payment-methods",
+        "operation": "payment_methods"
+      }
+    ],
     "invoices": [
       {
         "method": "POST",
@@ -94,6 +115,16 @@
       }
     ],
     "withdrawals": [
+      {
+        "method": "GET",
+        "path": "/v1/withdrawals/options",
+        "operation": "options"
+      },
+      {
+        "method": "POST",
+        "path": "/v1/withdrawals/estimate",
+        "operation": "estimate"
+      },
       {
         "method": "POST",
         "path": "/v1/withdrawals",
@@ -1132,7 +1163,206 @@
             "message": "Required."
           }
         ]
+      },
+      "withdrawal_fee_exceeded": {
+        "type": "about:blank",
+        "title": "Conflict",
+        "status": 409,
+        "detail": "Actual withdrawal fee 1.7 exceeds max_fee 1.0.",
+        "code": "withdrawal_fee_exceeded",
+        "actual_fee": "1.7",
+        "max_fee": "1.0"
+      },
+      "withdrawal_idempotency_conflict": {
+        "type": "about:blank",
+        "title": "Conflict",
+        "status": 409,
+        "detail": "External order ID was already used with different withdrawal parameters.",
+        "code": "withdrawal_idempotency_conflict",
+        "existing_withdrawal_id": "wdr_74BPZFhr9qy9Uz2fbRkdJX",
+        "conflicting_fields": [
+          "amount",
+          "network"
+        ]
       }
+    },
+    "catalog": {
+      "authentication": "Anonymous (no Authorization or X-Request-Timestamp headers)",
+      "get": {
+        "method": "GET",
+        "path": "/v1/catalog",
+        "cache_control": "public, max-age=60",
+        "conditional_header": "If-None-Match",
+        "etag_format": "weak",
+        "not_modified_status": 304,
+        "unknown_query_status": 400,
+        "unknown_query_code": "query_parameter_unknown",
+        "response": {
+          "min_invoice_usd": "1.00",
+          "max_invoice_usd": "1000000.00",
+          "fiat_currencies": [
+            "USD",
+            "EUR"
+          ],
+          "items": [
+            {
+              "currency": "USDT",
+              "network": "TRC20",
+              "chain_id": 728126428,
+              "token_decimals": 6,
+              "withdrawal_amount_precision": 6,
+              "contract_address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+              "deposit_status": "available",
+              "withdrawal_status": "available",
+              "min_deposit": "1",
+              "min_withdrawal": "1"
+            }
+          ]
+        }
+      }
+    },
+    "rates": {
+      "authentication": "Payment (pk_) or Payout (rk_) key with verified HMAC",
+      "get": {
+        "method": "GET",
+        "path": "/v1/rates",
+        "cache_control": "private, no-store",
+        "filters": [
+          "currency",
+          "fiat"
+        ],
+        "default_fiat": "USD",
+        "response": {
+          "items": [
+            {
+              "currency": "USDT",
+              "fiat": "USD",
+              "rate": "1",
+              "as_of": 1766700000
+            }
+          ]
+        }
+      }
+    },
+    "projects": {
+      "authentication": "Payment (pk_) key with verified HMAC",
+      "payment_methods": {
+        "method": "GET",
+        "path": "/v1/projects/{project_id}/payment-methods",
+        "cache_control": "private, no-store",
+        "payout_key_status": 403,
+        "payout_key_code": "payment_key_required",
+        "response": {
+          "project_id": "prj_1",
+          "is_test": false,
+          "min_invoice_usd": "1.00",
+          "max_invoice_usd": "1000000.00",
+          "max_deposit_usd": "50000.00",
+          "customer_fee_percent": 0,
+          "payment_window_seconds": 1800,
+          "fiat_currencies": [
+            "USD",
+            "EUR"
+          ],
+          "items": [
+            {
+              "currency": "USDT",
+              "network": "TRC20",
+              "chain_id": 728126428,
+              "token_decimals": 6,
+              "contract_address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+              "status": "available",
+              "min_deposit": "1"
+            }
+          ]
+        }
+      }
+    },
+    "withdrawals": {
+      "authentication": "Payout (rk_) key with verified HMAC",
+      "payment_key_status": 403,
+      "payment_key_code": "payout_key_required",
+      "options": {
+        "method": "GET",
+        "path": "/v1/withdrawals/options",
+        "cache_control": "private, no-store",
+        "response": {
+          "is_test": false,
+          "items": [
+            {
+              "currency": "USDT",
+              "network": "TRC20",
+              "chain_id": 728126428,
+              "token_decimals": 6,
+              "withdrawal_amount_precision": 6,
+              "status": "available",
+              "min_amount": "1",
+              "fee": "0.85",
+              "cold_destination_fee": "1.7"
+            }
+          ],
+          "limits": {
+            "max_amount_usd": "50000.00",
+            "max_active": 20,
+            "free_slots": 19,
+            "whitelist_required": false
+          }
+        }
+      },
+      "estimate": {
+        "method": "POST",
+        "path": "/v1/withdrawals/estimate",
+        "cache_control": "private, no-store",
+        "body": {
+          "currency": "USDT",
+          "network": "TRC20",
+          "destination_address": "TF5sU8ARfUXFwxrdHoQbnU8iEtmkuG8Mpk",
+          "amount": "10"
+        },
+        "response": {
+          "currency": "USDT",
+          "network": "TRC20",
+          "token_decimals": 6,
+          "withdrawal_amount_precision": 6,
+          "min_amount": "1",
+          "fee": "1.7",
+          "cold_destination_fee": "1.7",
+          "destination_state": "cold",
+          "priced_blind": false,
+          "binding": false,
+          "estimated_at": 1766700000,
+          "amount": "10",
+          "recipient_amount": "10",
+          "total_debit": "11.7",
+          "available_balance": "240.5",
+          "sufficient_balance": true,
+          "blockers": []
+        }
+      },
+      "create_controls": {
+        "method": "POST",
+        "path": "/v1/withdrawals",
+        "body": {
+          "amount": "10",
+          "currency": "USDT",
+          "network": "TRC20",
+          "destination_address": "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+          "external_order_id": "payout-order-1",
+          "max_fee": "1.00"
+        },
+        "new_status": 201,
+        "replay_status": 200,
+        "replay_header": "Idempotent-Replayed",
+        "replay_header_value": "true",
+        "fee_exceeded_status": 409,
+        "fee_exceeded_code": "withdrawal_fee_exceeded",
+        "idempotency_conflict_status": 409,
+        "idempotency_conflict_code": "withdrawal_idempotency_conflict"
+      },
+      "list_item_optional_chain_fields": [
+        "tx_hash",
+        "explorer_url"
+      ]
     },
     "invoices": {
       "authentication": "Payment key with verified HMAC",

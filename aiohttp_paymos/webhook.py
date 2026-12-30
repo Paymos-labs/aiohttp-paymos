@@ -78,6 +78,7 @@ __all__ = (
     "RawBodyInput",
     "SecretInput",
     "WebhookDeduplicationStore",
+    "WebhookEnvironmentMismatchError",
     "WebhookError",
     "WebhookMethodNotAllowedError",
     "WebhookPayloadError",
@@ -86,6 +87,7 @@ __all__ = (
     "WebhookVerificationError",
     "WebhookVerificationResult",
     "build_webhook_signature_header",
+    "classify_webhook_secret_environment",
     "extract_aiohttp_webhook_signature_header",
     "extract_webhook_signature_header",
     "get_paymos_webhook_event",
@@ -98,9 +100,11 @@ __all__ = (
     "sign_webhook_payload",
     "strict_json_loads",
     "validate_webhook_envelope",
+    "validate_webhook_secret_environment_parity",
     "verify_webhook_headers",
     "verify_webhook_signature",
     "verify_webhook_signature_detailed",
+    "verify_webhook_signature_with_matched_secrets",
     "webhook_error_to_problem",
     "webhook_error_to_response",
 )
@@ -214,6 +218,21 @@ class WebhookUnsupportedMediaTypeError(WebhookError):
         super().__init__(message, reason=reason)
 
 
+class WebhookEnvironmentMismatchError(WebhookError):
+    """Raised when ``data.is_test`` conflicts with an explicit ``whsec_live_``/``whsec_test_`` secret prefix."""
+
+    http_status = 403
+    problem_code = "environment_mismatch"
+
+    def __init__(
+        self,
+        message: str = "Webhook payload environment does not match the matched signing secret.",
+        *,
+        reason: str = "environment_mismatch",
+    ) -> None:
+        super().__init__(message, reason=reason)
+
+
 @dataclass(frozen=True)
 class ParsedWebhookHeader:
     """Parsed Paymos ``X-Webhook-Signature`` header."""
@@ -290,6 +309,12 @@ def webhook_error_to_problem(exc: WebhookError) -> ProblemDetails:
             400,
             "invalid_payload",
             "Webhook payload is malformed.",
+        )
+    if isinstance(exc, WebhookEnvironmentMismatchError):
+        return build_problem_details(
+            403,
+            "environment_mismatch",
+            "Webhook payload environment does not match the matched signing secret.",
         )
     return build_problem_details(
         401,
@@ -629,7 +654,58 @@ def build_webhook_signature_header(
     return ",".join(parts)
 
 
-def verify_webhook_signature_detailed(
+def classify_webhook_secret_environment(secret: str | bytes | None) -> bool | None:
+    """Return ``False`` for ``whsec_live_*``, ``True`` for ``whsec_test_*``, else ``None``."""
+    if isinstance(secret, bytes):
+        try:
+            secret_str = secret.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(secret, str):
+        secret_str = secret
+    else:
+        return None
+    lower = secret_str.lower()
+    if lower.startswith("whsec_live_"):
+        return False
+    if lower.startswith("whsec_test_"):
+        return True
+    return None
+
+
+def validate_webhook_secret_environment_parity(
+    event_data: Any,
+    matched_secrets: str | Sequence[str] | None,
+) -> None:
+    """Enforce explicit ``whsec_live_``/``whsec_test_`` matched secret vs strict boolean ``data.is_test`` parity.
+
+    Generic unprefixed ``whsec_*`` secrets remain backwards compatible.
+    """
+    if matched_secrets is None:
+        return
+    if isinstance(matched_secrets, str):
+        candidates: tuple[str, ...] = (matched_secrets,)
+    else:
+        candidates = tuple(matched_secrets)
+
+    explicit_expected: set[bool] = set()
+    for secret_item in candidates:
+        expected = classify_webhook_secret_environment(secret_item)
+        if expected is not None:
+            explicit_expected.add(expected)
+
+    if len(explicit_expected) > 1:
+        raise WebhookEnvironmentMismatchError()
+    if not explicit_expected:
+        return
+
+    expected_is_test = next(iter(explicit_expected))
+    raw_is_test = event_data.get("is_test") if isinstance(event_data, Mapping) else None
+    if type(raw_is_test) is not bool or raw_is_test is not expected_is_test:
+        raise WebhookEnvironmentMismatchError()
+
+
+def verify_webhook_signature_with_matched_secrets(
     raw_body: RawBodyInput,
     signature_header: str | None,
     secret: SecretInput | None,
@@ -638,27 +714,36 @@ def verify_webhook_signature_detailed(
     tolerance_seconds: int = DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
     now_seconds: int | None = None,
     max_body_bytes: int = DEFAULT_MAX_WEBHOOK_BODY_BYTES,
-) -> WebhookVerificationResult:
-    """Verify ``X-Webhook-Signature`` in constant time across ALL ``(secret, v1)`` pairs."""
+) -> tuple[WebhookVerificationResult, tuple[str, ...]]:
+    """Verify ``X-Webhook-Signature`` in constant time and return ``(result, matched_secrets)``."""
     if isinstance(max_body_bytes, bool) or not isinstance(max_body_bytes, int) or max_body_bytes < 1:
-        return WebhookVerificationResult(
-            valid=False,
-            reason="invalid_max_body_bytes",
-            message="max_body_bytes must be a positive integer.",
+        return (
+            WebhookVerificationResult(
+                valid=False,
+                reason="invalid_max_body_bytes",
+                message="max_body_bytes must be a positive integer.",
+            ),
+            (),
         )
 
     raw_bytes = _to_required_bytes(raw_body)
     if raw_bytes is None:
-        return WebhookVerificationResult(
-            valid=False,
-            reason="invalid_body",
-            message="Webhook body must be bytes or valid UTF-8 string.",
+        return (
+            WebhookVerificationResult(
+                valid=False,
+                reason="invalid_body",
+                message="Webhook body must be bytes or valid UTF-8 string.",
+            ),
+            (),
         )
     if len(raw_bytes) > max_body_bytes:
-        return WebhookVerificationResult(
-            valid=False,
-            reason="payload_too_large",
-            message=f"Webhook payload exceeds maximum allowed size of {max_body_bytes} bytes.",
+        return (
+            WebhookVerificationResult(
+                valid=False,
+                reason="payload_too_large",
+                message=f"Webhook payload exceeds maximum allowed size of {max_body_bytes} bytes.",
+            ),
+            (),
         )
 
     if (
@@ -667,13 +752,16 @@ def verify_webhook_signature_detailed(
         or tolerance_seconds < MIN_WEBHOOK_TOLERANCE_SECONDS
         or tolerance_seconds > MAX_WEBHOOK_TOLERANCE_SECONDS
     ):
-        return WebhookVerificationResult(
-            valid=False,
-            reason="invalid_tolerance",
-            message=(
-                f"Webhook tolerance must be an integer between "
-                f"{MIN_WEBHOOK_TOLERANCE_SECONDS} and {MAX_WEBHOOK_TOLERANCE_SECONDS} seconds."
+        return (
+            WebhookVerificationResult(
+                valid=False,
+                reason="invalid_tolerance",
+                message=(
+                    f"Webhook tolerance must be an integer between "
+                    f"{MIN_WEBHOOK_TOLERANCE_SECONDS} and {MAX_WEBHOOK_TOLERANCE_SECONDS} seconds."
+                ),
             ),
+            (),
         )
 
     if now_seconds is None:
@@ -685,37 +773,49 @@ def verify_webhook_signature_detailed(
             or now_seconds <= 0
             or now_seconds > MAX_UNIX_TIMESTAMP
         ):
-            return WebhookVerificationResult(
-                valid=False,
-                reason="invalid_timestamp",
-                message="Reference Unix timestamp must be a positive integer.",
+            return (
+                WebhookVerificationResult(
+                    valid=False,
+                    reason="invalid_timestamp",
+                    message="Reference Unix timestamp must be a positive integer.",
+                ),
+                (),
             )
         current = now_seconds
 
     if not isinstance(signature_header, str) or not signature_header:
-        return WebhookVerificationResult(
-            valid=False,
-            reason="missing_signature",
-            message=f"Missing {WEBHOOK_SIGNATURE_HEADER} header.",
+        return (
+            WebhookVerificationResult(
+                valid=False,
+                reason="missing_signature",
+                message=f"Missing {WEBHOOK_SIGNATURE_HEADER} header.",
+            ),
+            (),
         )
 
     parsed = parse_webhook_signature_header(signature_header)
     if parsed is None:
-        return WebhookVerificationResult(
-            valid=False,
-            reason="malformed_header",
-            message=f"Malformed {WEBHOOK_SIGNATURE_HEADER} header.",
+        return (
+            WebhookVerificationResult(
+                valid=False,
+                reason="malformed_header",
+                message=f"Malformed {WEBHOOK_SIGNATURE_HEADER} header.",
+            ),
+            (),
         )
 
     skew = abs(current - parsed.timestamp)
     if skew > tolerance_seconds:
-        return WebhookVerificationResult(
-            valid=False,
-            reason="timestamp_skew",
-            message="Webhook timestamp is outside the allowed replay tolerance window.",
-            timestamp=parsed.timestamp,
-            signature_count=len(parsed.signatures),
-            skew_seconds=skew,
+        return (
+            WebhookVerificationResult(
+                valid=False,
+                reason="timestamp_skew",
+                message="Webhook timestamp is outside the allowed replay tolerance window.",
+                timestamp=parsed.timestamp,
+                signature_count=len(parsed.signatures),
+                skew_seconds=skew,
+            ),
+            (),
         )
 
     signed_payload = parsed.timestamp_str.encode("ascii") + b"." + raw_bytes
@@ -729,13 +829,16 @@ def verify_webhook_signature_detailed(
         dummy_digest = hmac.new(_DUMMY_TIMING_KEY, signed_payload, hashlib.sha256).digest()
         for candidate_digest in candidate_digests:
             hmac.compare_digest(candidate_digest, dummy_digest)
-        return WebhookVerificationResult(
-            valid=False,
-            reason="invalid_secret",
-            message="At least one valid whsec_* webhook signing secret is required.",
-            timestamp=parsed.timestamp,
-            signature_count=len(parsed.signatures),
-            skew_seconds=skew,
+        return (
+            WebhookVerificationResult(
+                valid=False,
+                reason="invalid_secret",
+                message="At least one valid whsec_* webhook signing secret is required.",
+                timestamp=parsed.timestamp,
+                signature_count=len(parsed.signatures),
+                skew_seconds=skew,
+            ),
+            (),
         )
 
     expected_digests = [
@@ -747,32 +850,69 @@ def verify_webhook_signature_detailed(
     matched = 0
     matched_index: int | None = None
     matched_secret_index: int | None = None
+    matched_secret_indices: list[int] = []
     for secret_idx, expected_digest in enumerate(expected_digests):
+        secret_matched = 0
         for sig_idx, candidate_digest in enumerate(candidate_digests):
             if hmac.compare_digest(candidate_digest, expected_digest):
                 matched |= 1
+                secret_matched |= 1
                 if matched_index is None:
                     matched_index = sig_idx
                     matched_secret_index = secret_idx
+        if secret_matched == 1:
+            matched_secret_indices.append(secret_idx)
 
     if matched == 1 and matched_index is not None:
-        return WebhookVerificationResult(
-            valid=True,
-            timestamp=parsed.timestamp,
-            matched_index=matched_index,
-            matched_secret_index=matched_secret_index,
-            signature_count=len(parsed.signatures),
-            skew_seconds=skew,
+        matched_secrets = tuple(
+            secret_bytes_list[idx].decode("utf-8") for idx in matched_secret_indices
+        )
+        return (
+            WebhookVerificationResult(
+                valid=True,
+                timestamp=parsed.timestamp,
+                matched_index=matched_index,
+                matched_secret_index=matched_secret_index,
+                signature_count=len(parsed.signatures),
+                skew_seconds=skew,
+            ),
+            matched_secrets,
         )
 
-    return WebhookVerificationResult(
-        valid=False,
-        reason="signature_mismatch",
-        message="Webhook signature did not match payload.",
-        timestamp=parsed.timestamp,
-        signature_count=len(parsed.signatures),
-        skew_seconds=skew,
+    return (
+        WebhookVerificationResult(
+            valid=False,
+            reason="signature_mismatch",
+            message="Webhook signature did not match payload.",
+            timestamp=parsed.timestamp,
+            signature_count=len(parsed.signatures),
+            skew_seconds=skew,
+        ),
+        (),
     )
+
+
+def verify_webhook_signature_detailed(
+    raw_body: RawBodyInput,
+    signature_header: str | None,
+    secret: SecretInput | None,
+    *,
+    previous_secret: str | None = None,
+    tolerance_seconds: int = DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
+    now_seconds: int | None = None,
+    max_body_bytes: int = DEFAULT_MAX_WEBHOOK_BODY_BYTES,
+) -> WebhookVerificationResult:
+    """Verify ``X-Webhook-Signature`` in constant time across ALL ``(secret, v1)`` pairs."""
+    result, _ = verify_webhook_signature_with_matched_secrets(
+        raw_body,
+        signature_header,
+        secret,
+        previous_secret=previous_secret,
+        tolerance_seconds=tolerance_seconds,
+        now_seconds=now_seconds,
+        max_body_bytes=max_body_bytes,
+    )
+    return result
 
 
 def verify_webhook_headers(
@@ -1099,7 +1239,7 @@ async def parse_paymos_webhook(
     raw_bytes = await read_limited_request_body(request, max_body_bytes=max_body_bytes)
 
     # Step 3: Constant-time verification (uniform error on failure; zero secret-presence oracle).
-    result = verify_webhook_signature_detailed(
+    result, matched_secrets = verify_webhook_signature_with_matched_secrets(
         raw_bytes,
         sig_header,
         secret,
@@ -1121,6 +1261,10 @@ async def parse_paymos_webhook(
         raw_bytes,
         require_known_event_type=require_known_event_type,
     )
+
+    # Step 5: Enforce explicit whsec_live_/whsec_test_ matched secret vs strict boolean data.is_test parity
+    # strictly BEFORE deduplication and downstream handler dispatch.
+    validate_webhook_secret_environment_parity(event["data"], matched_secrets)
 
     request[PAYMOS_WEBHOOK_EVENT_KEY] = event
     request[PAYMOS_WEBHOOK_RAW_BODY_KEY] = raw_bytes
