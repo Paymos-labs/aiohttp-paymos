@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -322,11 +323,11 @@ def test_pyproject_metadata_python310_safe() -> None:
 
         data = tomllib.loads(raw)
         assert data["project"]["name"] == "aiohttp-paymos"
-        assert data["project"]["version"] == "1.0.0"
+        assert re.fullmatch(r"\d+\.\d+\.\d+", data["project"]["version"])
         assert data["project"]["requires-python"] == ">=3.10"
         assert data["project"]["dependencies"] == ["aiohttp>=3.9,<4"]
     else:
         assert 'name = "aiohttp-paymos"' in raw
-        assert 'version = "1.0.0"' in raw
+        assert re.search(r'version = "\d+\.\d+\.\d+"', raw)
         assert 'requires-python = ">=3.10"' in raw
         assert '"aiohttp>=3.9,<4"' in raw

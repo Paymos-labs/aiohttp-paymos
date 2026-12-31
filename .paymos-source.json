@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/aiohttp-paymos",
-  "source_commit": "d346891879e2a6912978ac008f6c7945dd359d68",
-  "version": "1.0.1"
+  "source_commit": "f0df8318ffc88779943ab46fbade98ecfa9894b3",
+  "version": "1.0.2"
 }

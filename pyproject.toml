@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aiohttp-paymos"
-version = "1.0.1"
+version = "1.0.2"
 description = "Async aiohttp client and aiohttp.web webhook verification middleware for the Paymos Merchant API v1 (USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 mainnet networks)"
 readme = "README.md"
 license = "MIT"
